@@ -8,9 +8,15 @@ import streamlit as st
 
 DATA_PATHS = (Path("data/players_clean.csv"), Path("players_clean.csv"))
 NUMERIC_COLUMNS = (
+    "Age",
     "Min",
     "90s",
     "Gls",
+    "G-PK",
+    "PK",
+    "PKatt",
+    "Ast",
+    "G+A",
     "Sh",
     "SoT",
     "Expected_Gls_by_Sh",
@@ -19,6 +25,7 @@ NUMERIC_COLUMNS = (
     "Sh_per90",
     "SoT%",
     "G/Sh",
+    "G/SoT",
 )
 COLUMN_LABELS = {
     "Player": "선수",
@@ -212,9 +219,9 @@ def localize_display_values(frame):
     return display_frame
 
 
-@st.cache_data
+@st.cache_data(show_spinner="선수 데이터를 불러오는 중입니다...")
 def load_data(uploaded_bytes=None, source_path=None):
-    """Load and prepare the player dataset from a path or uploaded CSV bytes."""
+    """Load, normalize, and prepare the player dataset."""
     if uploaded_bytes is not None:
         players = pd.read_csv(BytesIO(uploaded_bytes), encoding="utf-8-sig")
     elif source_path is not None:
@@ -223,83 +230,620 @@ def load_data(uploaded_bytes=None, source_path=None):
         raise ValueError("CSV 파일 경로 또는 업로드 데이터가 필요합니다.")
 
     for column in NUMERIC_COLUMNS:
-        if column in players.columns:
-            players[column] = pd.to_numeric(players[column], errors="coerce")
+        if column not in players.columns:
+            players[column] = float("nan")
+        players[column] = pd.to_numeric(players[column], errors="coerce")
 
-    goals = players["Gls"] if "Gls" in players.columns else pd.Series(index=players.index, dtype=float)
-    shots = players["Sh"] if "Sh" in players.columns else pd.Series(index=players.index, dtype=float)
-    total_shots = shots.sum(min_count=1)
-    if pd.notna(total_shots) and total_shots > 0:
-        overall_goal_rate = goals.sum(min_count=1) / total_shots
-    else:
-        overall_goal_rate = float("nan")
+    for column in ("Nation_clean", "Squad", "Comp_clean", "Main_Pos"):
+        if column not in players.columns:
+            players[column] = pd.NA
 
-    if "Expected_Gls_by_Sh" not in players.columns:
-        players["Expected_Gls_by_Sh"] = float("nan")
+    goals = players["Gls"]
+    shots = players["Sh"]
+    expected_rate = goals.sum(min_count=1) / shots.sum(min_count=1)
+    if pd.isna(expected_rate) or not shots.gt(0).any():
+        expected_rate = float("nan")
+    expected_fallback = shots * expected_rate
     missing_expected = players["Expected_Gls_by_Sh"].isna()
-    players.loc[missing_expected, "Expected_Gls_by_Sh"] = (
-        shots.loc[missing_expected] * overall_goal_rate
-    )
+    players.loc[missing_expected, "Expected_Gls_by_Sh"] = expected_fallback.loc[
+        missing_expected
+    ]
+    players["Finishing_Diff"] = goals - players["Expected_Gls_by_Sh"]
 
-    if "Finishing_Diff" not in players.columns:
-        players["Finishing_Diff"] = float("nan")
-    missing_difference = players["Finishing_Diff"].isna()
-    players.loc[missing_difference, "Finishing_Diff"] = (
-        goals.loc[missing_difference]
-        - players.loc[missing_difference, "Expected_Gls_by_Sh"]
-    )
+    if "Player" in players.columns and "Squad" in players.columns:
+        is_vitinha = players["Player"].astype("string").str.casefold().eq("vitinha")
+        is_psg = players["Squad"].astype("string").str.casefold().eq(
+            "paris saint-germain"
+        )
+        players = players.loc[~is_vitinha | is_psg]
 
-    return players
+    return players.reset_index(drop=True)
 
 
 def summarize_by_group(players, group_column):
-    single_group_players = players.loc[
-        ~players[group_column].astype("string").str.contains("/", na=False)
-    ]
-    grouped_players = single_group_players.assign(
-        **{group_column: single_group_players[group_column].fillna("미상")}
-    ).groupby(group_column, dropna=False)
+    if group_column not in players.columns:
+        return pd.DataFrame()
+    groups = players[group_column].astype("string")
+    single_group_players = players.loc[~groups.str.contains("/", na=False)].copy()
+    single_group_players[group_column] = single_group_players[group_column].fillna(
+        "미상"
+    )
     aggregations = {"Player": "size"}
     labels = {"Player": "선수 수"}
-    if "Finishing_Diff" in players.columns:
-        aggregations["Finishing_Diff"] = "mean"
-        labels["Finishing_Diff"] = "평균 결정력 차이"
-    if "G/Sh" in players.columns:
-        aggregations["G/Sh"] = "mean"
-        labels["G/Sh"] = "평균 슈팅당 득점"
-
+    summary_metrics = (
+        ("Finishing_Diff", "평균 결정력 차이"),
+        ("G/Sh", "평균 슈팅당 득점"),
+        ("Gls", "평균 득점"),
+        ("G-PK", "평균 페널티킥 제외 득점"),
+        ("G+A", "평균 득점+도움"),
+        ("Sh_per90", "평균 90분당 슈팅"),
+        ("SoT%", "평균 유효 슈팅률"),
+        ("Min", "평균 출전 시간(분)"),
+        ("Age", "평균 나이"),
+    )
+    for column, label in summary_metrics:
+        if column in single_group_players.columns:
+            aggregations[column] = "mean"
+            labels[column] = label
     return (
-        grouped_players.agg(aggregations)
+        single_group_players.groupby(group_column, dropna=False)
+        .agg(aggregations)
         .rename(columns=labels)
-        .rename_axis(COLUMN_LABELS.get(group_column, group_column))
         .reset_index()
     )
 
 
+def number_or_nan(value):
+    return pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
+
+
+def format_number(value, decimals=2, suffix=""):
+    value = number_or_nan(value)
+    if pd.isna(value):
+        return "데이터 없음"
+    return f"{value:,.{decimals}f}{suffix}"
+
+
+def player_label(row):
+    return (
+        f"{format_display_value(row.get('Player'), 'Player')} — "
+        f"{format_display_value(row.get('Squad'), 'Squad')} ("
+        f"{format_display_value(row.get('Comp_clean'), 'Comp_clean')})"
+    )
+
+
+def localize_table(frame):
+    return localize_display_values(frame).rename(columns=COLUMN_LABELS)
+
+
+def render_banner():
+    st.markdown(
+        """<div style="padding:1.2rem 1.5rem;border-radius:0.8rem;"
+        "background:linear-gradient(110deg,#102a43,#176b87);color:white;">
+        <div style="font-size:0.9rem;opacity:.85">유럽 5대 리그 · 선수 데이터 분석</div>
+        <div style="font-size:1.8rem;font-weight:700;margin-top:.25rem">
+        슈팅 기대치 대비 실제 득점의 우열</div>
+        <div style="margin-top:.35rem">결정력 차이 = 실제 득점 − 슈팅 기대 득점</div>
+        </div>""",
+        unsafe_allow_html=True,
+    )
+
+
+def render_dashboard(players, selected_index, chart_basis):
+    render_banner()
+    st.caption(
+        f"현재 필터 조건으로 조회 중인 선수는 {len(players):,}명입니다. "
+        "결정력 차이는 이 데이터 범위에서 실제 득점과 슈팅 기대 득점의 차이를 나타냅니다."
+    )
+    best = players.dropna(subset=["Finishing_Diff"]).nlargest(1, "Finishing_Diff")
+    worst = players.dropna(subset=["Finishing_Diff"]).nsmallest(1, "Finishing_Diff")
+    kpis = st.columns(4)
+    kpis[0].metric("조회 선수 수", f"{len(players):,}명")
+    kpis[1].metric("평균 득점", format_number(players["Gls"].mean()))
+    kpis[2].metric(
+        "최고 결정력 차이",
+        format_number(best.iloc[0]["Finishing_Diff"], suffix="")
+        if not best.empty
+        else "데이터 없음",
+        format_display_value(best.iloc[0]["Player"], "Player") if not best.empty else None,
+    )
+    kpis[3].metric(
+        "최저 결정력 차이",
+        format_number(worst.iloc[0]["Finishing_Diff"])
+        if not worst.empty
+        else "데이터 없음",
+        format_display_value(worst.iloc[0]["Player"], "Player") if not worst.empty else None,
+    )
+
+    st.info(
+        "**결정력 차이 = 실제 득점 − 슈팅 기대 득점**\n\n"
+        "양수(+)는 기대 득점보다 실제 득점이 많았고, 음수(−)는 적었다는 뜻입니다. "
+        "CSV의 슈팅 기대 득점이 없거나 결측이면 전체 데이터의 득점/슈팅 비율로 추정합니다. "
+        "시즌 데이터의 비교 지표이므로 슈팅 표본과 상황을 함께 고려하세요."
+    )
+
+    selected = players.loc[selected_index]
+    leaders = players.dropna(subset=["Finishing_Diff"])
+    if leaders.empty:
+        st.info("결정력 차이를 계산할 수 있는 선수 데이터가 없습니다.")
+    else:
+        top = leaders.nlargest(1, "Finishing_Diff").iloc[0]
+        bottom = leaders.nsmallest(1, "Finishing_Diff").iloc[0]
+        shot_leader = players.dropna(subset=["Sh_per90"]).nlargest(1, "Sh_per90")
+        contribution = players.dropna(subset=["G+A"]).nlargest(1, "G+A")
+        insight_columns = st.columns(3)
+        with insight_columns[0]:
+            st.markdown("#### 자동 인사이트")
+            st.write(
+                f"가장 큰 초과 득점은 **{format_display_value(top['Player'], 'Player')}**의 "
+                f"{top['Finishing_Diff']:+.2f}골, 미달은 "
+                f"**{format_display_value(bottom['Player'], 'Player')}**의 "
+                f"{bottom['Finishing_Diff']:+.2f}골입니다."
+            )
+        with insight_columns[1]:
+            st.markdown("#### 선택 선수 요약")
+            difference = number_or_nan(selected.get("Finishing_Diff"))
+            if pd.isna(difference):
+                st.write("선택 선수의 결정력 차이를 계산할 수 없습니다.")
+            elif difference > 0:
+                st.write(f"**{format_display_value(selected['Player'], 'Player')}**는 기대치보다 {difference:.2f}골 더 득점했습니다.")
+            elif difference < 0:
+                st.write(f"**{format_display_value(selected['Player'], 'Player')}**는 기대치보다 {abs(difference):.2f}골 적게 득점했습니다.")
+            else:
+                st.write(f"**{format_display_value(selected['Player'], 'Player')}**의 실제 득점은 기대치와 같습니다.")
+            goals, expected = number_or_nan(selected.get("Gls")), number_or_nan(selected.get("Expected_Gls_by_Sh"))
+            if pd.notna(goals) and pd.notna(expected):
+                st.caption(f"실제 {goals:.1f}골 · 기대 {expected:.1f}골")
+        with insight_columns[2]:
+            st.markdown("#### 공격 기여·슈팅량")
+            if not contribution.empty:
+                row = contribution.iloc[0]
+                st.write(f"득점+도움 최다: **{format_display_value(row['Player'], 'Player')}** ({row['G+A']:.1f})")
+            if not shot_leader.empty:
+                row = shot_leader.iloc[0]
+                st.write(f"90분당 슈팅 최다: **{format_display_value(row['Player'], 'Player')}** ({row['Sh_per90']:.2f})")
+            st.caption(f"필터 평균 득점: {format_number(players['Gls'].mean())}골")
+
+    if chart_basis == "시즌 누적":
+        x_column, y_column = "Expected_Gls_by_Sh", "Gls"
+        x_label, y_label = "슈팅 기대 득점", "실제 득점"
+    else:
+        players["Expected_Gls_per90"] = players["Expected_Gls_by_Sh"] / players["90s"].where(players["90s"].gt(0))
+        x_column, y_column = "Expected_Gls_per90", "Gls_per90"
+        x_label, y_label = "90분당 슈팅 기대 득점", "90분당 실제 득점"
+
+    st.subheader("슈팅 기대치 대비 실제 득점")
+    chart_data = players.dropna(subset=[x_column, y_column, "Finishing_Diff"]).copy()
+    if chart_data.empty:
+        st.info("선택한 산점도 기준으로 표시할 수 있는 수치 데이터가 없습니다.")
+        return
+    chart_data["선수 표시"] = chart_data["Player"].map(
+        lambda value: format_display_value(value, "Player")
+    )
+    chart_data["구단 표시"] = chart_data["Squad"].map(
+        lambda value: format_display_value(value, "Squad")
+    )
+    chart_data["리그 표시"] = chart_data["Comp_clean"].map(
+        lambda value: format_display_value(value, "Comp_clean")
+    )
+    chart = px.scatter(
+        chart_data,
+        x=x_column,
+        y=y_column,
+        color="Finishing_Diff",
+        color_continuous_scale="RdYlGn",
+        hover_name="선수 표시",
+        hover_data={
+            "선수 표시": False,
+            "구단 표시": True,
+            "리그 표시": True,
+            "Main_Pos": True,
+            "Min": ":,.0f",
+            "Finishing_Diff": ":+.2f",
+            x_column: False,
+            y_column: False,
+        },
+        labels={
+            "구단 표시": "소속팀",
+            "리그 표시": "리그",
+            "Main_Pos": "주 포지션",
+            "Min": "출전 시간(분)",
+            "Finishing_Diff": "결정력 차이",
+            x_column: x_label,
+            y_column: y_label,
+        },
+        title=f"{x_label} 대비 {y_label}",
+    )
+    lower = float(pd.concat([chart_data[x_column], chart_data[y_column]]).min())
+    upper = float(pd.concat([chart_data[x_column], chart_data[y_column]]).max())
+    chart.add_shape(
+        type="line", x0=lower, y0=lower, x1=upper, y1=upper,
+        line={"color": "gray", "dash": "dash", "width": 1},
+    )
+    top_indices = players.dropna(subset=["Finishing_Diff"]).nlargest(5, "Finishing_Diff").index.tolist()
+    bottom_indices = players.dropna(subset=["Finishing_Diff"]).nsmallest(5, "Finishing_Diff").index.tolist()
+    groups = (
+        ("선택 선수", [selected_index], "#111111", "star"),
+        ("결정력 초과 TOP 5", top_indices, "#00a86b", "diamond"),
+        ("결정력 미달 TOP 5", bottom_indices, "#d62728", "x"),
+    )
+    seen = set()
+    for label, indices, color, symbol in groups:
+        unique = [index for index in indices if index not in seen]
+        seen.update(unique)
+        points = chart_data.loc[chart_data.index.intersection(unique)]
+        if points.empty:
+            continue
+        chart.add_scatter(
+            x=points[x_column], y=points[y_column], mode="markers",
+            marker={"color": color, "size": 15, "symbol": symbol, "line": {"color": "white", "width": 1}},
+            name=label,
+            text=points["선수 표시"] + " — " + points["구단 표시"],
+            hovertemplate="%{text}<extra>" + label + "</extra>",
+        )
+    chart.update_layout(legend_title_text="하이라이트")
+    st.plotly_chart(chart, width="stretch")
+    st.caption("대각선 위는 기대 득점보다 실제 득점이 많고, 아래는 적은 선수입니다.")
+
+
+def render_player_detail(players, indices, labels, selected_index):
+    st.title("선수 상세 · 맞대결")
+    st.subheader("개별 선수 상세 조회")
+    selected_index = st.selectbox(
+        "선수 선택", options=indices,
+        format_func=lambda index: labels[index], key="selected_player_index",
+    )
+    selected = players.loc[selected_index]
+    details = (
+        ("소속팀", format_display_value(selected.get("Squad"), "Squad")),
+        ("리그", format_display_value(selected.get("Comp_clean"), "Comp_clean")),
+        ("국적", format_display_value(selected.get("Nation_clean"), "Nation_clean")),
+        ("포지션", selected.get("Main_Pos")),
+        ("나이", format_number(selected.get("Age"), 0)),
+        ("출전 시간(분)", format_number(selected.get("Min"), 0)),
+        ("득점", format_number(selected.get("Gls"), 1)),
+        ("슈팅", format_number(selected.get("Sh"), 1)),
+        ("유효 슈팅률", format_number(selected.get("SoT%"), 1, "%")),
+        ("슈팅당 득점", format_number(selected.get("G/Sh"), 3)),
+        ("슈팅 기대 득점", format_number(selected.get("Expected_Gls_by_Sh"))),
+        ("결정력 차이", format_number(selected.get("Finishing_Diff"), suffix="골")),
+    )
+    detail_columns = st.columns(4)
+    for index, (label, value) in enumerate(details):
+        detail_columns[index % 4].metric(label, "데이터 없음" if pd.isna(value) else str(value))
+
+    st.subheader("선택 선수 자동 해석")
+    difference = number_or_nan(selected.get("Finishing_Diff"))
+    average_difference = players["Finishing_Diff"].mean()
+    goals, non_penalty, penalties = (number_or_nan(selected.get(column)) for column in ("Gls", "G-PK", "PK"))
+    assists, total_contribution = number_or_nan(selected.get("Ast")), number_or_nan(selected.get("G+A"))
+    notes = []
+    if pd.notna(difference):
+        verdict = "기대치보다 높은 득점" if difference > 0 else "기대치보다 낮은 득점" if difference < 0 else "기대치와 같은 득점"
+        notes.append(f"결정력 차이는 **{difference:+.2f}골**로, {verdict}입니다.")
+        if pd.notna(average_difference):
+            notes.append(f"현재 필터 평균({average_difference:+.2f}골)과 비교하면 {'높습니다' if difference > average_difference else '낮습니다'}.")
+    if pd.notna(goals) and pd.notna(penalties) and goals > 0:
+        notes.append(f"득점 중 페널티킥은 {penalties:.0f}골({penalties / goals:.0%})이며, 페널티킥 제외 득점은 {non_penalty:.0f}골입니다." if pd.notna(non_penalty) else f"득점 중 페널티킥은 {penalties:.0f}골({penalties / goals:.0%})입니다.")
+    if pd.notna(total_contribution) and pd.notna(assists):
+        notes.append(f"득점+도움은 {total_contribution:.0f}회(도움 {assists:.0f}회 포함)입니다.")
+    if notes:
+        st.markdown("\n\n".join(f"- {note}" for note in notes))
+    else:
+        st.info("자동 해석에 필요한 지표가 부족합니다.")
+
+    st.subheader("두 선수 비교")
+    if len(indices) < 2:
+        st.info("비교하려면 현재 필터 조건에 해당하는 선수가 두 명 이상 필요합니다.")
+        return
+    if st.session_state.get("comparison_player_a") not in indices:
+        st.session_state["comparison_player_a"] = selected_index
+    if st.session_state.get("comparison_player_b") not in indices or st.session_state.get("comparison_player_b") == st.session_state.get("comparison_player_a"):
+        st.session_state["comparison_player_b"] = next(index for index in indices if index != st.session_state["comparison_player_a"])
+    comparison_columns = st.columns(2)
+    player_a = comparison_columns[0].selectbox("선수 A", indices, format_func=lambda index: labels[index], key="comparison_player_a")
+    player_b_options = [index for index in indices if index != player_a]
+    if st.session_state.get("comparison_player_b") not in player_b_options:
+        st.session_state["comparison_player_b"] = player_b_options[0]
+    player_b = comparison_columns[1].selectbox("선수 B", player_b_options, format_func=lambda index: labels[index], key="comparison_player_b")
+    comparison_metrics = (
+        "Gls", "G-PK", "PK", "PKatt", "Ast", "G+A", "Sh_per90", "SoT%",
+        "G/Sh", "G/SoT", "Min", "90s", "Age", "Expected_Gls_by_Sh", "Finishing_Diff",
+    )
+    rows, chart_rows = [], []
+    for column in comparison_metrics:
+        value_a, value_b = number_or_nan(players.loc[player_a, column]), number_or_nan(players.loc[player_b, column])
+        rows.append({
+            "지표": COLUMN_LABELS.get(column, column),
+            "선수 A": format_number(value_a, 1 if column == "SoT%" else 2, "%" if column == "SoT%" else ""),
+            "선수 B": format_number(value_b, 1 if column == "SoT%" else 2, "%" if column == "SoT%" else ""),
+        })
+        if pd.notna(value_a) and pd.notna(value_b):
+            scale = max(abs(value_a), abs(value_b))
+            chart_rows.extend((
+                {"지표": COLUMN_LABELS.get(column, column), "선수": labels[player_a], "상대 지수": value_a / scale * 100 if scale else 0},
+                {"지표": COLUMN_LABELS.get(column, column), "선수": labels[player_b], "상대 지수": value_b / scale * 100 if scale else 0},
+            ))
+    chart_columns = st.columns([1, 1.4])
+    with chart_columns[0]:
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    with chart_columns[1]:
+        if chart_rows:
+            comparison_chart = px.bar(
+                pd.DataFrame(chart_rows), x="상대 지수", y="지표", color="선수",
+                barmode="group", orientation="h", range_x=[-110, 110],
+                title="지표별 상대 지수 (각 지표의 최댓값 절대값 = 100)",
+            )
+            comparison_chart.add_vline(x=0, line_color="gray", line_width=1)
+            st.plotly_chart(comparison_chart, width="stretch")
+        else:
+            st.info("비교 차트를 만들 수 있는 공통 지표가 없습니다.")
+
+
+def render_extra_charts(players, selected):
+    finishing_tab, efficiency_tab, distribution_tab = st.tabs(
+        ["결정력 초과/미달", "슈팅 효율", "결정력 분포"]
+    )
+    with finishing_tab:
+        valid = players.dropna(subset=["Finishing_Diff"])
+        over = valid.loc[valid["Finishing_Diff"].gt(0)].nlargest(10, "Finishing_Diff")
+        under = valid.loc[valid["Finishing_Diff"].lt(0)].nsmallest(10, "Finishing_Diff")
+        chart_rows = []
+        for name, group in (("결정력 초과", over), ("결정력 미달", under)):
+            for _, row in group.iterrows():
+                chart_rows.append({"선수": player_label(row), "결정력 차이": row["Finishing_Diff"], "구분": name})
+        if chart_rows:
+            chart = px.bar(
+                pd.DataFrame(chart_rows), x="결정력 차이", y="선수", color="구분",
+                orientation="h", color_discrete_map={"결정력 초과": "#00a86b", "결정력 미달": "#d62728"},
+                title="결정력 초과/미달 TOP 10",
+            )
+            chart.add_vline(x=0, line_color="gray", line_width=1)
+            chart.update_layout(yaxis={"categoryorder": "total ascending"})
+            st.plotly_chart(chart, width="stretch")
+        else:
+            st.info("결정력 차이를 계산할 데이터가 없습니다.")
+
+    with efficiency_tab:
+        selected_name = format_display_value(selected.get("Player"), "Player")
+        available = [column for column in ("SoT%", "G/Sh", "G/SoT") if column in players]
+        if not available:
+            st.info("슈팅 효율 지표가 없습니다.")
+        else:
+            chart_columns = st.columns(len(available))
+            for position, column in enumerate(available):
+                player_value = number_or_nan(selected.get(column))
+                average = pd.to_numeric(players[column], errors="coerce").mean()
+                with chart_columns[position]:
+                    if pd.isna(player_value) or pd.isna(average):
+                        st.info(f"{COLUMN_LABELS[column]} 값이 부족합니다.")
+                        continue
+                    comparison = pd.DataFrame([
+                        {"대상": selected_name, "값": player_value},
+                        {"대상": "필터 평균", "값": average},
+                    ])
+                    chart = px.bar(
+                        comparison, x="대상", y="값", color="대상", text="값",
+                        title=COLUMN_LABELS[column], labels={"값": COLUMN_LABELS[column]},
+                    )
+                    chart.update_traces(texttemplate="%{text:.2f}", textposition="outside")
+                    st.plotly_chart(chart, width="stretch")
+        st.caption(f"선택 선수: {selected_name} · 필터 평균은 현재 조건의 산술 평균입니다.")
+
+    with distribution_tab:
+        distribution_by = st.selectbox(
+            "분포 기준", options=("Comp_clean", "Main_Pos"),
+            format_func=lambda column: "리그" if column == "Comp_clean" else "포지션",
+            key="finishing_distribution_group",
+        )
+        distribution = players.dropna(subset=["Finishing_Diff"]).copy()
+        distribution = distribution.loc[
+            ~distribution[distribution_by].astype("string").str.contains("/", na=False)
+        ]
+        if distribution_by == "Comp_clean":
+            major_leagues = ("Premier League", "La Liga", "Bundesliga", "Serie A", "Ligue 1")
+            distribution = distribution.loc[distribution["Comp_clean"].isin(major_leagues)]
+        if distribution.empty:
+            st.info("선택한 기준에서 표시할 결정력 차이 데이터가 없습니다.")
+        else:
+            distribution["그룹 표시"] = distribution[distribution_by].map(
+                lambda value: format_display_value(value, distribution_by)
+            )
+            display_players = distribution["Player"].map(lambda value: format_display_value(value, "Player"))
+            distribution["선수 표시"] = display_players
+            chart = px.box(
+                distribution, x="그룹 표시", y="Finishing_Diff", points="outliers",
+                hover_data={"선수 표시": True, "Finishing_Diff": ":+.2f"},
+                labels={"그룹 표시": COLUMN_LABELS[distribution_by], "Finishing_Diff": "결정력 차이"},
+                title=f"{COLUMN_LABELS[distribution_by]}별 결정력 차이 분포",
+            )
+            st.plotly_chart(chart, width="stretch")
+            if distribution_by == "Comp_clean":
+                shown = set(distribution["Comp_clean"].dropna())
+                st.caption("표시 리그: " + ", ".join(LEAGUE_NAMES_KO[league] for league in major_leagues if league in shown))
+
+
+def render_advanced_analysis(players, selected):
+    st.subheader("슈팅 양과 효율")
+    efficiency_metric = st.selectbox(
+        "슈팅 효율 지표", options=("SoT%", "G/Sh", "G/SoT"),
+        format_func=lambda column: COLUMN_LABELS[column], key="advanced_efficiency_metric",
+    )
+    scatter = players.dropna(subset=["Sh_per90", efficiency_metric]).copy()
+    if scatter.empty:
+        st.info("슈팅량과 효율을 비교할 수 있는 데이터가 없습니다.")
+    else:
+        scatter["주 포지션 표시"] = scatter["Main_Pos"].fillna("미상")
+        scatter["선수 표시"] = scatter["Player"].map(lambda value: format_display_value(value, "Player"))
+        chart = px.scatter(
+            scatter, x="Sh_per90", y=efficiency_metric, color="주 포지션 표시",
+            size="Min", size_max=22, hover_name="선수 표시",
+            hover_data={"Squad": True, "Comp_clean": True, "Finishing_Diff": ":+.2f"},
+            labels={"Sh_per90": "90분당 슈팅", efficiency_metric: COLUMN_LABELS[efficiency_metric], "주 포지션 표시": "주 포지션"},
+            title=f"90분당 슈팅과 {COLUMN_LABELS[efficiency_metric]}",
+        )
+        selected_point = scatter.loc[scatter.index == selected.name]
+        if not selected_point.empty:
+            chart.add_scatter(
+                x=selected_point["Sh_per90"], y=selected_point[efficiency_metric],
+                mode="markers", marker={"color": "black", "symbol": "star", "size": 17},
+                name=f"선택 선수: {format_display_value(selected['Player'], 'Player')}",
+            )
+        st.plotly_chart(chart, width="stretch")
+
+    st.subheader("득점 구성과 PK 의존도")
+    goal_count = pd.to_numeric(players["Gls"], errors="coerce")
+    penalty_goals = pd.to_numeric(players["PK"], errors="coerce")
+    non_penalty_goals = pd.to_numeric(players["G-PK"], errors="coerce")
+    players_with_pk = players.assign(
+        PK_득점_비율=(penalty_goals / goal_count.where(goal_count.gt(0))) * 100
+    )
+    contribution_columns = st.columns(2)
+    with contribution_columns[0]:
+        share = players_with_pk.dropna(subset=["PK_득점_비율"]).nlargest(10, "PK_득점_비율")
+        if share.empty:
+            st.info("PK 의존도를 계산할 득점 데이터가 없습니다.")
+        else:
+            chart_data = share[["Player", "PK_득점_비율"]].copy()
+            chart_data["선수"] = chart_data["Player"].map(lambda value: format_display_value(value, "Player"))
+            chart = px.bar(chart_data, x="PK_득점_비율", y="선수", orientation="h", title="PK 득점 비중 TOP 10", labels={"PK_득점_비율": "전체 득점 중 PK 비중(%)"})
+            st.plotly_chart(chart, width="stretch")
+    with contribution_columns[1]:
+        contribution = players.assign(
+            비PK득점=non_penalty_goals,
+            PK득점=penalty_goals,
+            도움=pd.to_numeric(players["Ast"], errors="coerce"),
+        ).dropna(subset=["G+A"]).nlargest(10, "G+A")
+        if contribution.empty:
+            st.info("득점+도움 기여 데이터를 확인할 수 없습니다.")
+        else:
+            contribution["선수 표시"] = contribution["Player"].map(lambda value: format_display_value(value, "Player"))
+            melted = contribution.melt(
+                id_vars=["선수 표시"], value_vars=["비PK득점", "PK득점", "도움"],
+                var_name="기여 유형", value_name="횟수",
+            )
+            chart = px.bar(
+                melted, x="횟수", y="선수 표시", color="기여 유형", orientation="h",
+                title="득점+도움 기여 TOP 10", labels={"선수 표시": "선수"},
+            )
+            chart.update_layout(barmode="stack")
+            st.plotly_chart(chart, width="stretch")
+
+    st.subheader("리그·포지션·구단 및 출전 시간·나이 비교")
+    group_column = st.selectbox(
+        "비교 기준", options=("Comp_clean", "Main_Pos", "Squad"),
+        format_func=lambda column: {"Comp_clean": "리그", "Main_Pos": "포지션", "Squad": "구단"}[column],
+        key="advanced_group_column",
+    )
+    grouped = players.copy()
+    if group_column in ("Comp_clean", "Squad"):
+        grouped = grouped.loc[~grouped[group_column].astype("string").str.contains("/", na=False)]
+    metrics = [column for column in ("Player", "Min", "90s", "Age", "Gls", "G-PK", "PK", "PKatt", "Ast", "G+A", "Sh_per90", "SoT%", "G/Sh", "G/SoT", "Finishing_Diff") if column in grouped]
+    if grouped.empty:
+        st.info("단일 리그·구단 기준으로 비교할 데이터가 없습니다.")
+    else:
+        summary = grouped.groupby(group_column, dropna=False)[metrics].agg({"Player": "size", **{column: "mean" for column in metrics if column != "Player"}})
+        summary = summary.rename(columns={"Player": "선수 수"}).rename_axis(COLUMN_LABELS.get(group_column, group_column)).reset_index()
+        if "Finishing_Diff" in summary:
+            summary = summary.sort_values("Finishing_Diff", ascending=False, na_position="last")
+        st.dataframe(localize_table(summary.head(25)), hide_index=True, width="stretch")
+
+
+def render_league_club_summary(players):
+    st.subheader("리그·구단 평균 결정력 요약")
+    league_tab, club_tab = st.tabs(["리그별", "구단별"])
+    for tab, column, label in ((league_tab, "Comp_clean", "리그"), (club_tab, "Squad", "구단")):
+        with tab:
+            summary = summarize_by_group(players, column)
+            if summary.empty:
+                st.info(f"{label}별 요약을 만들 데이터가 없습니다.")
+                continue
+            st.dataframe(localize_table(summary), hide_index=True, width="stretch")
+            if "평균 결정력 차이" in summary and summary["평균 결정력 차이"].notna().any():
+                chart_data = summary.sort_values("평균 결정력 차이", ascending=False).head(20).copy()
+                chart_data["그룹 표시"] = chart_data[column].map(lambda value: format_display_value(value, column))
+                chart = px.bar(
+                    chart_data, x="평균 결정력 차이", y="그룹 표시", orientation="h",
+                    title=f"{label} 평균 결정력 차이 TOP 20",
+                    labels={"그룹 표시": label},
+                )
+                chart.add_vline(x=0, line_color="gray", line_width=1)
+                st.plotly_chart(chart, width="stretch")
+
+
+def render_rankings_and_data(players):
+    st.title("순위 · 전체 데이터")
+    over, under = st.columns(2)
+    columns = ["Player", "Squad", "Comp_clean", "Main_Pos", "Gls", "Expected_Gls_by_Sh", "Finishing_Diff"]
+    with over:
+        st.markdown("### 결정력 초과 TOP 10")
+        table = players.dropna(subset=["Finishing_Diff"]).nlargest(10, "Finishing_Diff")[columns]
+        if table.empty:
+            st.info("결정력 초과 순위를 표시할 데이터가 없습니다.")
+        else:
+            st.dataframe(localize_table(table), hide_index=True, width="stretch")
+    with under:
+        st.markdown("### 결정력 미달 TOP 10")
+        table = players.dropna(subset=["Finishing_Diff"]).nsmallest(10, "Finishing_Diff")[columns]
+        if table.empty:
+            st.info("결정력 미달 순위를 표시할 데이터가 없습니다.")
+        else:
+            st.dataframe(localize_table(table), hide_index=True, width="stretch")
+
+    st.subheader("필터링된 전체 선수 목록")
+    sort_options = ("Finishing_Diff", "Gls", "G-PK", "PK", "Ast", "G+A", "Sh_per90", "SoT%", "G/Sh", "G/SoT", "Min", "90s", "Age")
+    sort_column = st.selectbox(
+        "정렬 기준", sort_options,
+        format_func=lambda column: COLUMN_LABELS.get(column, column),
+        key="full_list_sort_column",
+    )
+    sort_direction = st.radio("정렬 방향", ("내림차순", "오름차순"), horizontal=True, key="full_list_sort_direction")
+    sorted_players = players.sort_values(sort_column, ascending=sort_direction == "오름차순", na_position="last")
+    display_players = localize_table(sorted_players)
+    st.dataframe(display_players, hide_index=True, width="stretch")
+    st.download_button(
+        "필터링된 전체 목록 CSV 다운로드",
+        data=display_players.to_csv(index=False).encode("utf-8-sig"),
+        file_name="filtered_players.csv", mime="text/csv",
+    )
+
+
 st.set_page_config(page_title="유럽 5대 리그 결정력 분석", layout="wide")
-st.title("유럽 5대 리그 선수 슈팅·결정력 분석")
-st.caption(
-    "슈팅 기대 득점과 실제 득점을 비교하고, 출전 시간·리그·포지션별 선수 데이터를 탐색합니다."
-)
 
-data_path = next((path for path in DATA_PATHS if path.is_file()), None)
-if data_path is None:
-    uploaded_file = st.file_uploader("선수 CSV 파일 업로드", type="csv")
-    if uploaded_file is None:
-        st.info("기본 데이터 파일을 찾을 수 없습니다. UTF-8 CSV 파일을 업로드해 주세요.")
-        st.stop()
-    data = load_data(uploaded_bytes=uploaded_file.getvalue())
-else:
-    data = load_data(source_path=str(data_path))
-
-required_columns = ("Player", "Squad", "Comp_clean", "Main_Pos", "Min", "Gls", "Sh")
-missing_columns = [column for column in required_columns if column not in data.columns]
-if missing_columns:
-    st.error(f"CSV에 필수 컬럼이 없습니다: {', '.join(missing_columns)}")
+try:
+    data_path = next((path for path in DATA_PATHS if path.is_file()), None)
+    if data_path is not None:
+        data = load_data(source_path=str(data_path))
+        data_source_name = str(data_path)
+    else:
+        with st.sidebar:
+            uploaded_file = st.file_uploader("선수 CSV 파일 업로드", type="csv")
+        if uploaded_file is None:
+            st.info("기본 데이터 파일을 찾을 수 없습니다. UTF-8 CSV 파일을 업로드해 주세요.")
+            st.stop()
+        data = load_data(uploaded_bytes=uploaded_file.getvalue())
+        data_source_name = uploaded_file.name
+except (OSError, UnicodeDecodeError, pd.errors.ParserError, pd.errors.EmptyDataError) as error:
+    st.error(f"CSV를 읽지 못했습니다: {error}")
     st.stop()
+
+if data.empty:
+    st.warning("CSV에 표시할 선수 데이터가 없습니다.")
+    st.stop()
+if "Player" not in data.columns:
+    st.warning("CSV에 선수 이름을 나타내는 Player 컬럼이 없습니다.")
+    st.stop()
+
+for column in ("Nation_clean", "Squad", "Comp_clean", "Main_Pos"):
+    if column not in data.columns:
+        data[column] = pd.NA
+for column in NUMERIC_COLUMNS:
+    if column not in data.columns:
+        data[column] = float("nan")
 
 league_options = sorted(data["Comp_clean"].dropna().astype(str).unique())
 position_options = sorted(data["Main_Pos"].dropna().astype(str).unique())
+PAGE_NAMES = ("대시보드", "선수 상세 · 맞대결", "리그 · 포지션 · 구단 분석", "순위 · 전체 데이터")
 
 
 def reset_filters():
@@ -310,639 +854,71 @@ def reset_filters():
 
 
 with st.sidebar:
-    st.header("필터 및 탐색")
-    st.session_state.setdefault("selected_leagues", league_options)
-    st.session_state.setdefault("selected_positions", position_options)
-    st.session_state.setdefault("minimum_minutes", 450)
-    st.session_state.setdefault("search_term", "")
-    st.button("필터 초기화", on_click=reset_filters)
+    st.header("페이지")
+    st.radio("분석 메뉴", PAGE_NAMES, key="active_page", label_visibility="collapsed")
+    st.divider()
+    st.header("필터")
+    st.button("필터 초기화", on_click=reset_filters, use_container_width=True)
+    if "selected_leagues" not in st.session_state:
+        st.session_state["selected_leagues"] = league_options
+    if "selected_positions" not in st.session_state:
+        st.session_state["selected_positions"] = position_options
+    st.session_state["selected_leagues"] = [value for value in st.session_state["selected_leagues"] if value in league_options]
+    st.session_state["selected_positions"] = [value for value in st.session_state["selected_positions"] if value in position_options]
     selected_leagues = st.multiselect(
-        "리그",
-        options=league_options,
+        "리그", league_options,
         format_func=lambda value: format_display_value(value, "Comp_clean"),
         key="selected_leagues",
     )
-    selected_positions = st.multiselect(
-        "포지션",
-        options=position_options,
-        key="selected_positions",
-    )
-    minimum_minutes = st.slider(
-        "최소 출전 시간(분)",
-        min_value=0,
-        max_value=3500,
-        step=50,
-        key="minimum_minutes",
-    )
-    search_term = st.text_input("선수명 또는 소속팀 검색", key="search_term")
-    chart_basis = st.radio(
-        "산점도 표시 기준",
-        options=("시즌 누적", "90분당 환산"),
-    )
+    selected_positions = st.multiselect("주 포지션", position_options, key="selected_positions")
+    st.slider("최소 출전 시간(분)", 0, 3500, step=50, key="minimum_minutes")
+    st.text_input("영문 또는 한글 선수·팀 검색", key="search_term")
+    st.radio("산점도 기준", ("시즌 누적", "90분당 환산"), key="chart_basis")
+    st.caption(f"데이터: {data_source_name}")
 
-filtered = data[
-    data["Comp_clean"].astype(str).isin(selected_leagues)
-    & data["Main_Pos"].astype(str).isin(selected_positions)
-    & data["Min"].ge(minimum_minutes)
+filtered = data.loc[
+    data["Comp_clean"].astype("string").isin(selected_leagues)
+    & data["Main_Pos"].astype("string").isin(selected_positions)
+    & data["Min"].ge(st.session_state["minimum_minutes"])
 ].copy()
+search = st.session_state["search_term"].strip()
+if search:
+    searchable_columns = ("Player", "Nation_clean", "Squad", "Comp_clean")
+    matches = pd.Series(False, index=filtered.index)
+    for column in searchable_columns:
+        source = filtered[column].astype("string").fillna("")
+        localized = filtered[column].map(lambda value: format_display_value(value, column)).astype("string")
+        matches |= source.str.contains(search, case=False, na=False, regex=False)
+        matches |= localized.str.contains(search, case=False, na=False, regex=False)
+    filtered = filtered.loc[matches].copy()
 
-if search_term.strip():
-    search = search_term.strip()
-    player_match = (
-        filtered["Player"].astype(str).str.contains(
-            search, case=False, na=False, regex=False
-        )
-        | filtered["Player"]
-        .map(lambda value: format_display_value(value, "Player"))
-        .str.contains(search, case=False, na=False, regex=False)
-    )
-    squad_match = (
-        filtered["Squad"].astype(str).str.contains(
-            search, case=False, na=False, regex=False
-        )
-        | filtered["Squad"]
-        .map(lambda value: format_display_value(value, "Squad"))
-        .str.contains(search, case=False, na=False, regex=False)
-    )
-    filtered = filtered[player_match | squad_match]
-
-st.subheader(
-    f"현재 조회된 선수: {len(filtered):,}명 / 전체 {len(data):,}명"
-)
-
+st.caption(f"현재 조회 선수: **{len(filtered):,}명** / 데이터 전체 {len(data):,}명")
 if filtered.empty:
-    st.warning("선택한 필터 조건에 해당하는 선수가 없습니다. 필터를 조정해 주세요.")
+    st.warning("선택한 필터 조건에 해당하는 선수가 없습니다. 필터를 조정하거나 초기화해 주세요.")
     st.stop()
 
-player_indices = list(filtered.index)
-player_labels = (
-    filtered["Player"].map(lambda value: format_display_value(value, "Player"))
-    + " — "
-    + filtered["Squad"].map(lambda value: format_display_value(value, "Squad"))
-    + " ("
-    + filtered["Comp_clean"].map(lambda value: format_display_value(value, "Comp_clean"))
-    + ")"
-)
-player_label_by_index = dict(zip(player_indices, player_labels))
-if st.session_state.get("selected_player_index") not in player_indices:
-    st.session_state["selected_player_index"] = player_indices[0]
+indices = filtered.index.tolist()
+labels = {index: player_label(filtered.loc[index]) for index in indices}
+if st.session_state.get("selected_player_index") not in indices:
+    st.session_state["selected_player_index"] = indices[0]
+selected_index = st.session_state["selected_player_index"]
+selected_player = filtered.loc[selected_index]
 
-st.subheader("개별 선수 상세 조회")
-selected_player_index = st.selectbox(
-    "선수 선택",
-    options=player_indices,
-    format_func=lambda index: str(player_label_by_index[index]),
-    key="selected_player_index",
-)
-player = filtered.loc[selected_player_index]
-
-detail_columns = st.columns(4)
-details = (
-    ("소속팀", format_display_value(player.get("Squad"), "Squad")),
-    ("리그", format_display_value(player.get("Comp_clean"), "Comp_clean")),
-    ("국적", format_display_value(player.get("Nation_clean"), "Nation_clean")),
-    ("포지션", player.get("Main_Pos")),
-    ("나이", player.get("Age")),
-    ("출전 시간(분)", player.get("Min")),
-    ("득점", player.get("Gls")),
-    ("슈팅", player.get("Sh")),
-    ("유효 슈팅률", player.get("SoT%")),
-    ("슈팅당 득점", player.get("G/Sh")),
-    ("슈팅 기대 득점", player.get("Expected_Gls_by_Sh")),
-    ("결정력 차이", player.get("Finishing_Diff")),
-)
-for index, (label, value) in enumerate(details):
-    if pd.isna(value):
-        display_value = "데이터 없음"
-    elif isinstance(value, (int, float)):
-        display_value = f"{value:,.2f}"
-    else:
-        display_value = str(value)
-    detail_columns[index % len(detail_columns)].metric(label, display_value)
-
-best = filtered.dropna(subset=["Finishing_Diff"]).nlargest(1, "Finishing_Diff")
-worst = filtered.dropna(subset=["Finishing_Diff"]).nsmallest(1, "Finishing_Diff")
-metric_columns = st.columns(4)
-metric_columns[0].metric("조회 선수 수", f"{len(filtered):,}명")
-metric_columns[1].metric("평균 득점", f"{filtered['Gls'].mean():.2f}")
-
-if best.empty:
-    metric_columns[2].metric("최고 결정력 차이", "데이터 없음")
-else:
-    row = best.iloc[0]
-    metric_columns[2].metric(
-        "최고 결정력 차이",
-        format_display_value(row["Player"], "Player"),
-        f"{row['Finishing_Diff']:+.2f}",
+page = st.session_state["active_page"]
+if page == "대시보드":
+    render_dashboard(filtered, selected_index, st.session_state["chart_basis"])
+elif page == "선수 상세 · 맞대결":
+    render_player_detail(filtered, indices, labels, selected_index)
+elif page == "리그 · 포지션 · 구단 분석":
+    st.title("리그 · 포지션 · 구단 분석")
+    charts_tab, summary_tab, advanced_tab = st.tabs(
+        ["추가 분석 차트", "리그·구단 평균 결정력 요약", "심화 지표 분석"]
     )
-if worst.empty:
-    metric_columns[3].metric("최저 결정력 차이", "데이터 없음")
-else:
-    row = worst.iloc[0]
-    metric_columns[3].metric(
-        "최저 결정력 차이",
-        format_display_value(row["Player"], "Player"),
-        f"{row['Finishing_Diff']:+.2f}",
-    )
-
-st.info(
-    "**결정력 차이 = 실제 득점 − 슈팅 기대 득점**\n\n"
-    "- 양수(+)는 기대 득점보다 실제 득점이 많았다는 뜻입니다.\n"
-    "- 음수(−)는 기대 득점보다 실제 득점이 적었다는 뜻입니다.\n\n"
-    "이는 해당 데이터 범위에서의 비교 지표입니다. 슈팅 표본과 상황을 함께 고려해야 하며, "
-    "선수의 장기적인 결정력을 단독으로 확정하는 값은 아닙니다."
-)
-
-if chart_basis == "시즌 누적":
-    x_column, y_column = "Expected_Gls_by_Sh", "Gls"
-    x_label, y_label = "슈팅 기반 기대 득점", "실제 득점"
-else:
-    x_column, y_column = "Sh_per90", "Gls_per90"
-    x_label, y_label = "90분당 슈팅", "90분당 득점"
-
-plot_data = filtered.dropna(subset=[x_column, y_column, "Finishing_Diff"])
-st.subheader("슈팅 대비 득점 산점도")
-if plot_data.empty:
-    st.warning("선택한 산점도 기준으로 표시할 수 있는 수치 데이터가 없습니다.")
-else:
-    chart_data = plot_data.copy()
-    chart_data["Player_display"] = chart_data["Player"].map(
-        lambda value: format_display_value(value, "Player")
-    )
-    chart_data["Squad_display"] = chart_data["Squad"].map(
-        lambda value: format_display_value(value, "Squad")
-    )
-    chart_data["Comp_display"] = chart_data["Comp_clean"].map(
-        lambda value: format_display_value(value, "Comp_clean")
-    )
-    chart = px.scatter(
-        chart_data,
-        x=x_column,
-        y=y_column,
-        color="Finishing_Diff",
-        color_continuous_scale="RdYlGn",
-        hover_name="Player_display",
-        hover_data={
-            "Player": False,
-            "Squad": False,
-            "Comp_clean": False,
-            "Squad_display": True,
-            "Comp_display": True,
-            "Main_Pos": True,
-            "Min": ":,.0f",
-            "Gls": ":.1f",
-            "Sh": ":.1f",
-            "Finishing_Diff": ":+.2f",
-            "Player_display": False,
-            x_column: False,
-            y_column: False,
-        },
-        labels={
-            **COLUMN_LABELS,
-            "Player_display": "선수",
-            "Squad_display": "소속팀",
-            "Comp_display": "리그",
-            x_column: x_label,
-            y_column: y_label,
-        },
-        title=f"{x_label} 대비 {y_label}",
-    )
-    axis_values = pd.concat([plot_data[x_column], plot_data[y_column]]).dropna()
-    if not axis_values.empty:
-        lower, upper = float(axis_values.min()), float(axis_values.max())
-        chart.add_shape(
-            type="line",
-            x0=lower,
-            y0=lower,
-            x1=upper,
-            y1=upper,
-            line={"color": "gray", "dash": "dash", "width": 1},
-        )
-    overperformer_indices = filtered.dropna(subset=["Finishing_Diff"]).nlargest(
-        5, "Finishing_Diff"
-    ).index.tolist()
-    underperformer_indices = filtered.dropna(subset=["Finishing_Diff"]).nsmallest(
-        5, "Finishing_Diff"
-    ).index.tolist()
-    highlight_groups = (
-        ("선택 선수", [selected_player_index], "black", "star"),
-        ("결정력 초과 TOP 5", overperformer_indices, "#00a86b", "diamond"),
-        ("결정력 미달 TOP 5", underperformer_indices, "#d62728", "x"),
-    )
-    highlighted_indices = set()
-    for label, indices, color, symbol in highlight_groups:
-        unique_indices = [
-            index for index in indices if index not in highlighted_indices
-        ]
-        highlighted_indices.update(unique_indices)
-        highlight_data = filtered.loc[unique_indices].dropna(
-            subset=[x_column, y_column]
-        )
-        if highlight_data.empty:
-            continue
-        hover_names = (
-            highlight_data["Player"].map(
-                lambda value: format_display_value(value, "Player")
-            )
-            + " — "
-            + highlight_data["Squad"].map(
-                lambda value: format_display_value(value, "Squad")
-            )
-        )
-        chart.add_scatter(
-            x=highlight_data[x_column],
-            y=highlight_data[y_column],
-            mode="markers",
-            marker={
-                "color": color,
-                "line": {"color": "white", "width": 1},
-                "size": 15,
-                "symbol": symbol,
-            },
-            name=label,
-            text=hover_names,
-            hovertemplate="%{text}<extra>" + label + "</extra>",
-        )
-    chart.update_layout(legend_title_text="결정력 차이")
-    st.plotly_chart(chart, width="stretch")
-    st.caption("대각선 위는 x축 기준값보다 실제 득점이 많은 선수, 아래는 적은 선수입니다.")
-
-st.subheader("두 선수 비교")
-comparison_data = []
-comparison_chart_data = []
-if len(player_indices) < 2:
-    st.info("비교하려면 현재 필터 조건에 해당하는 선수가 두 명 이상 필요합니다.")
-else:
-    if st.session_state.get("comparison_player_a") not in player_indices:
-        st.session_state["comparison_player_a"] = player_indices[0]
-    if st.session_state.get("comparison_player_b") not in player_indices:
-        st.session_state["comparison_player_b"] = player_indices[1]
-    comparison_columns = st.columns(2)
-    comparison_player_a = comparison_columns[0].selectbox(
-        "선수 A",
-        options=player_indices,
-        format_func=lambda index: str(player_label_by_index[index]),
-        key="comparison_player_a",
-    )
-    comparison_player_b_options = [
-        index for index in player_indices if index != comparison_player_a
-    ]
-    if st.session_state.get("comparison_player_b") not in comparison_player_b_options:
-        st.session_state["comparison_player_b"] = comparison_player_b_options[0]
-    comparison_player_b = comparison_columns[1].selectbox(
-        "선수 B",
-        options=comparison_player_b_options,
-        format_func=lambda index: str(player_label_by_index[index]),
-        key="comparison_player_b",
-    )
-    comparison_metrics = (
-        "Gls",
-        "Sh",
-        "SoT%",
-        "G/Sh",
-        "Expected_Gls_by_Sh",
-        "Finishing_Diff",
-        "Gls_per90",
-    )
-    available_comparison_metrics = [
-        column for column in comparison_metrics if column in filtered.columns
-    ]
-    for column in available_comparison_metrics:
-        raw_values = [
-            pd.to_numeric(pd.Series([filtered.loc[index, column]]), errors="coerce").iloc[0]
-            for index in (comparison_player_a, comparison_player_b)
-        ]
-        display_values = []
-        for value in raw_values:
-            if pd.isna(value):
-                display_values.append("데이터 없음")
-            elif column == "SoT%":
-                display_values.append(f"{value:.1f}%")
-            else:
-                display_values.append(f"{value:,.2f}")
-        comparison_data.append(
-            {
-                "지표": COLUMN_LABELS[column],
-                "선수 A": display_values[0],
-                "선수 B": display_values[1],
-            }
-        )
-
-        if all(pd.notna(value) for value in raw_values):
-            scale = max(abs(value) for value in raw_values)
-            normalized_values = [
-                value / scale * 100 if scale else 0 for value in raw_values
-            ]
-            for player_name, value in zip(
-                (
-                    str(player_label_by_index[comparison_player_a]),
-                    str(player_label_by_index[comparison_player_b]),
-                ),
-                normalized_values,
-            ):
-                comparison_chart_data.append(
-                    {"지표": COLUMN_LABELS[column], "선수": player_name, "상대 지수": value}
-                )
-
-st.subheader("두 선수 비교 차트")
-if len(player_indices) < 2:
-    st.info("두 선수 비교 차트를 보려면 현재 필터 결과에 선수가 두 명 이상 필요합니다.")
-elif comparison_data:
-    st.caption(
-        f"선수 A: {player_label_by_index[comparison_player_a]} · "
-        f"선수 B: {player_label_by_index[comparison_player_b]}"
-    )
-    comparison_columns = st.columns(2)
-    with comparison_columns[0]:
-        st.dataframe(pd.DataFrame(comparison_data), hide_index=True, width="stretch")
-    with comparison_columns[1]:
-        if comparison_chart_data:
-            comparison_chart = px.bar(
-                pd.DataFrame(comparison_chart_data),
-                x="상대 지수",
-                y="지표",
-                color="선수",
-                barmode="group",
-                orientation="h",
-                range_x=[-110, 110],
-                labels={"상대 지수": "상대 지수 (지표별 최댓값 절대값 = 100)"},
-                title="핵심 지표 상대 비교",
-            )
-            comparison_chart.add_vline(x=0, line_color="gray", line_width=1)
-            st.plotly_chart(comparison_chart, width="stretch")
-            if len(comparison_chart_data) < len(comparison_data) * 2:
-                st.info("값이 없는 지표는 비교 차트에서 제외했습니다.")
-        else:
-            st.info("비교 차트를 만들 수 있는 공통 지표가 없습니다.")
-else:
-    st.info("현재 데이터에서 비교 가능한 핵심 지표를 찾지 못했습니다.")
-
-st.subheader("추가 분석 차트")
-finishing_tab, efficiency_tab, distribution_tab = st.tabs(
-    ["결정력 초과/미달", "슈팅 효율", "결정력 분포"]
-)
-
-with finishing_tab:
-    finishing_values = filtered.dropna(subset=["Finishing_Diff"])
-    positive_players = finishing_values.loc[
-        finishing_values["Finishing_Diff"] > 0
-    ].nlargest(10, "Finishing_Diff")
-    negative_players = finishing_values.loc[
-        finishing_values["Finishing_Diff"] < 0
-    ].nsmallest(10, "Finishing_Diff")
-    finishing_chart_data = []
-    for group_label, players in (
-        ("결정력 초과", positive_players),
-        ("결정력 미달", negative_players),
-    ):
-        for _, row in players.iterrows():
-            finishing_chart_data.append(
-                {
-                    "선수": (
-                        f"{format_display_value(row['Player'], 'Player')} — "
-                        f"{format_display_value(row['Squad'], 'Squad')}"
-                    ),
-                    "결정력 차이": row["Finishing_Diff"],
-                    "구분": group_label,
-                }
-            )
-    if finishing_chart_data:
-        finishing_chart = px.bar(
-            pd.DataFrame(finishing_chart_data),
-            x="결정력 차이",
-            y="선수",
-            color="구분",
-            orientation="h",
-            color_discrete_map={"결정력 초과": "#00a86b", "결정력 미달": "#d62728"},
-            labels={"결정력 차이": "실제 득점 − 슈팅 기대 득점"},
-            title="결정력 초과/미달 TOP 10",
-        )
-        finishing_chart.add_vline(x=0, line_color="gray", line_width=1)
-        finishing_chart.update_layout(yaxis={"categoryorder": "total ascending"})
-        st.plotly_chart(finishing_chart, width="stretch")
-    else:
-        st.info("현재 필터 결과에 표시할 양수 또는 음수 결정력 차이가 없습니다.")
-
-with efficiency_tab:
-    efficiency_columns = st.columns(2)
-    for column, display_name, position in (
-        ("SoT%", "유효 슈팅률", 0),
-        ("G/Sh", "슈팅당 득점", 1),
-    ):
-        with efficiency_columns[position]:
-            if column not in filtered.columns:
-                st.info(f"{display_name} 데이터가 없어 비교할 수 없습니다.")
-                continue
-            filtered_values = pd.to_numeric(filtered[column], errors="coerce")
-            player_value = pd.to_numeric(
-                pd.Series([player.get(column)]), errors="coerce"
-            ).iloc[0]
-            average_value = filtered_values.mean()
-            if pd.isna(player_value) or pd.isna(average_value):
-                st.info(f"{display_name} 값이 없어 비교할 수 없습니다.")
-                continue
-            player_display_name = format_display_value(
-                player.get("Player"), "Player"
-            )
-            efficiency_data = pd.DataFrame(
-                [
-                    {"대상": player_display_name, "값": player_value},
-                    {"대상": "필터 전체 평균", "값": average_value},
-                ]
-            )
-            efficiency_chart = px.bar(
-                efficiency_data,
-                x="대상",
-                y="값",
-                color="대상",
-                text="값",
-                title=display_name,
-                labels={"값": display_name},
-                color_discrete_map={
-                    player_display_name: "#2878b5",
-                    "필터 전체 평균": "#a7a7a7",
-                },
-            )
-            efficiency_chart.update_traces(texttemplate="%{text:.2f}", textposition="outside")
-            st.plotly_chart(efficiency_chart, width="stretch")
-    st.caption("필터 전체 평균은 현재 필터 결과에 포함된 선수들의 산술 평균입니다.")
-
-with distribution_tab:
-    distribution_by = st.selectbox(
-        "분포 기준",
-        options=("Comp_clean", "Main_Pos"),
-        format_func=lambda column: {
-            "Comp_clean": "리그",
-            "Main_Pos": "포지션",
-        }[column],
-        key="finishing_distribution_group",
-    )
-    distribution_data = filtered.dropna(subset=["Finishing_Diff"]).copy()
-    if distribution_by == "Comp_clean":
-        major_leagues = (
-            "Bundesliga",
-            "La Liga",
-            "Serie A",
-            "Premier League",
-            "Ligue 1",
-        )
-        distribution_data = distribution_data[
-            distribution_data["Comp_clean"].isin(major_leagues)
-        ]
-    distribution_data[distribution_by] = distribution_data[distribution_by].fillna(
-        "미상"
-    )
-    if distribution_data.empty:
-        st.info("현재 필터 결과에 표시할 결정력 차이 데이터가 없습니다.")
-    else:
-        distribution_data["표시 그룹"] = distribution_data[distribution_by].map(
-            lambda value: format_display_value(value, distribution_by)
-        )
-        distribution_chart_data = localize_display_values(distribution_data)
-        distribution_chart = px.box(
-            distribution_chart_data,
-            x="표시 그룹",
-            y="Finishing_Diff",
-            points="outliers",
-            hover_data=["Player", "Squad"],
-            labels={
-                "표시 그룹": COLUMN_LABELS[distribution_by],
-                "Finishing_Diff": "결정력 차이",
-            },
-            title=f"{COLUMN_LABELS[distribution_by]}별 결정력 차이 분포",
-        )
-        ranked_players = (
-            distribution_data.sort_values("Finishing_Diff", ascending=False)
-            .groupby(distribution_by, dropna=False)
-            .head(5)
-            .copy()
-        )
-        ranked_players["리그별 순위"] = (
-            ranked_players.groupby(distribution_by, dropna=False)[
-                "Finishing_Diff"
-            ]
-            .rank(method="first", ascending=False)
-            .astype(int)
-        )
-        rank_styles = {
-            1: ("#d62728", "star", "top center"),
-            2: ("#ff7f0e", "diamond", "bottom center"),
-            3: ("#2ca02c", "square", "top right"),
-            4: ("#9467bd", "triangle-up", "bottom right"),
-            5: ("#17becf", "cross", "top left"),
-        }
-        for rank, (color, symbol, text_position) in rank_styles.items():
-            rank_players = ranked_players.loc[
-                ranked_players["리그별 순위"] == rank
-            ]
-            if rank_players.empty:
-                continue
-            distribution_chart.add_scatter(
-                x=rank_players[distribution_by].map(
-                    lambda value: format_display_value(value, distribution_by)
-                ),
-                y=rank_players["Finishing_Diff"],
-                mode="markers+text",
-                marker={
-                    "color": color,
-                    "symbol": symbol,
-                    "size": 12,
-                    "line": {"color": "white", "width": 1},
-                },
-                text=rank_players["Player"].map(
-                    lambda value: format_display_value(value, "Player")
-                ),
-                textposition=text_position,
-                name=f"{COLUMN_LABELS[distribution_by]}별 TOP {rank}",
-                customdata=rank_players["Squad"]
-                .map(lambda value: format_display_value(value, "Squad"))
-                .to_frame()
-                .to_numpy(),
-                hovertemplate=(
-                    "%{text}<br>"
-                    "소속팀: %{customdata[0]}<br>"
-                    + f"{COLUMN_LABELS[distribution_by]}: "
-                    + "%{x}<br>결정력 차이: %{y:.2f}"
-                    + "<extra></extra>"
-                ),
-            )
-        st.plotly_chart(distribution_chart, width="stretch")
-
-st.subheader("리그·구단 평균 결정력 요약")
-league_tab, squad_tab = st.tabs(["리그별", "구단별"])
-for summary_tab, group_column, group_label in (
-    (league_tab, "Comp_clean", "리그"),
-    (squad_tab, "Squad", "구단"),
-):
+    with charts_tab:
+        render_extra_charts(filtered, selected_player)
     with summary_tab:
-        summary = summarize_by_group(filtered, group_column)
-        for metric_label in ("평균 결정력 차이", "평균 슈팅당 득점"):
-            if metric_label not in summary.columns or summary[metric_label].isna().all():
-                st.info(f"{group_label}별 {metric_label}를 계산할 데이터가 없습니다.")
-        st.dataframe(
-            localize_display_values(summary),
-            hide_index=True,
-            width="stretch",
-        )
-
-st.subheader("결정력 순위")
-overperformers, underperformers = st.columns(2)
-with overperformers:
-    st.markdown("#### 결정력 초과 TOP 10")
-    st.dataframe(
-        filtered.nlargest(10, "Finishing_Diff")[
-            ["Player", "Squad", "Comp_clean", "Main_Pos", "Gls", "Expected_Gls_by_Sh", "Finishing_Diff"]
-        ]
-        .pipe(localize_display_values)
-        .rename(columns=COLUMN_LABELS),
-        hide_index=True,
-        width="stretch",
-    )
-with underperformers:
-    st.markdown("#### 결정력 미달 TOP 10")
-    st.dataframe(
-        filtered.nsmallest(10, "Finishing_Diff")[
-            ["Player", "Squad", "Comp_clean", "Main_Pos", "Gls", "Expected_Gls_by_Sh", "Finishing_Diff"]
-        ]
-        .pipe(localize_display_values)
-        .rename(columns=COLUMN_LABELS),
-        hide_index=True,
-        width="stretch",
-    )
-
-st.subheader("필터링된 전체 선수 목록")
-sort_column = st.selectbox(
-    "정렬 기준",
-    options=("Finishing_Diff", "Gls", "Sh", "Min", "Gls_per90"),
-    format_func=lambda column: {
-        "Finishing_Diff": "결정력 차이",
-        "Gls": "득점",
-        "Sh": "슈팅",
-        "Min": "출전 시간(분)",
-        "Gls_per90": "90분당 득점",
-    }[column],
-)
-sort_direction = st.radio(
-    "정렬 방향",
-    options=("내림차순", "오름차순"),
-    horizontal=True,
-)
-if sort_column not in filtered.columns:
-    st.error(f"정렬에 필요한 컬럼이 없습니다: {sort_column}")
+        render_league_club_summary(filtered)
+    with advanced_tab:
+        render_advanced_analysis(filtered, selected_player)
 else:
-    sorted_players = filtered.sort_values(
-        sort_column,
-        ascending=sort_direction == "오름차순",
-        na_position="last",
-    )
-    display_players = localize_display_values(sorted_players).rename(
-        columns=COLUMN_LABELS
-    )
-    st.dataframe(display_players, hide_index=True, width="stretch")
-    csv_bytes = display_players.to_csv(index=False).encode("utf-8-sig")
-    st.download_button(
-        "필터링된 전체 목록 CSV 다운로드",
-        data=csv_bytes,
-        file_name="filtered_players.csv",
-        mime="text/csv",
-    )
+    render_rankings_and_data(filtered)
